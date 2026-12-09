@@ -4,7 +4,7 @@ run_yolo_pose.py
 YOLO11m-pose を用いて画像・動画からサイクリストの17キーポイント (x, y, conf) を高精度抽出し、
 BBox相対正規化特徴量 (51次元) として保存するデータ準備スクリプト。
 - デフォルトモデル: yolo11m-pose.pt
-- デフォルト推論解像度: 640 (CPU環境でのメモリ使用量を抑制)
+- デフォルト推論解像度: 1280 (CPU環境でのメモリ使用量を抑制)
 """
 
 import os
@@ -50,7 +50,7 @@ def process_video_or_images(
     source_dir: str,
     output_cache_path: str = "output/link1/keypoints_cache.npz",
     model_path: str = "yolo11m-pose.pt",
-    imgsz: int = 640,
+    imgsz: int = 1280,
     conf_threshold: float = 0.25,
 ):
     if not HAS_YOLO:
@@ -127,6 +127,6 @@ if __name__ == "__main__":
         source_dir="data/Image_Crops",
         output_cache_path="output/link1/keypoints_cache.npz",
         model_path="yolo11m-pose.pt",
-        imgsz=640,
+        imgsz=1280,
         conf_threshold=0.25,
     )
