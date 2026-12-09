@@ -85,7 +85,7 @@ class PoseDisplacementDataset(Dataset):
         d, feats = self._cache_data
         P, F = self.cfg["past_frames"], self.cfg["future_frames"]
         x = feats[s:s + P]
-        y = d[s + P - 1] - d[s + P:s + P + F]
+        y = d[s + P:s + P + F] - d[s + P - 1]
         return torch.from_numpy(x), torch.from_numpy(y.astype(np.float32))
 
 
@@ -174,157 +174,6 @@ class DeviationWarner:
                 }
 
 
-def recording_id(npz_path):
-    """Track files from the converter are named <recording>_veh<id>.npz."""
-    stem = os.path.splitext(os.path.basename(npz_path))[0]
-    recording, marker, _ = stem.rpartition("_veh")
-    return recording if marker and recording else stem
-
-
-def split_recordings(npz_files, cfg=CONFIG):
-    val_ratio = cfg["val_ratio"]
-    test_ratio = cfg["test_ratio"]
-    if not (0 < val_ratio < 1 and 0 < test_ratio < 1
-            and val_ratio + test_ratio < 1):
-        raise ValueError("val_ratio and test_ratio must be positive and sum to less than 1")
-
-    files_by_recording = {}
-    for path in npz_files:
-        files_by_recording.setdefault(recording_id(path), []).append(path)
-    recording_ids = sorted(files_by_recording)
-
-    rng = np.random.default_rng(cfg["seed"])
-    max_recordings = cfg["max_recordings"]
-    if max_recordings is not None:
-        if max_recordings < 1:
-            raise ValueError("max_recordings must be positive or None")
-        rng.shuffle(recording_ids)
-        recording_ids = recording_ids[:max_recordings]
-
-    if len(recording_ids) < 3:
-        raise ValueError(
-            "学習・検証・テストに分割するには、少なくとも3つの録画が必要です")
-
-    rng.shuffle(recording_ids)
-    val_count = max(1, int(round(len(recording_ids) * val_ratio)))
-    test_count = max(1, int(round(len(recording_ids) * test_ratio)))
-    train_count = len(recording_ids) - val_count - test_count
-    if train_count < 1:
-        raise ValueError(
-            "各データ分割に録画を割り当てられません。データ数または分割比率を確認してください")
-
-    train_ids = recording_ids[:train_count]
-    val_ids = recording_ids[train_count:train_count + val_count]
-    test_ids = recording_ids[train_count + val_count:]
-    return tuple(
-        [path for recording in ids for path in files_by_recording[recording]]
-        for ids in (train_ids, val_ids, test_ids)
-    ), (train_ids, val_ids, test_ids)
-
-
-def evaluate(model, loader, criterion, device, use_amp):
-    model.eval()
-    total_loss = 0.0
-    total_samples = 0
-    device_type = "cuda" if use_amp else "cpu"
-    with torch.inference_mode():
-        for bx, by in loader:
-            bx = bx.to(device, non_blocking=use_amp)
-            by = by.to(device, non_blocking=use_amp)
-            with torch.amp.autocast(device_type, enabled=use_amp):
-                loss = criterion(model(bx), by)
-            total_loss += loss.item() * len(bx)
-            total_samples += len(bx)
-    return total_loss / total_samples
-
-
-def train_model(npz_files, cfg=CONFIG):
-    np.random.seed(cfg["seed"])
-    torch.manual_seed(cfg["seed"])
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(cfg["seed"])
-
-    file_splits, recording_splits = split_recordings(npz_files, cfg)
-    datasets = [PoseDisplacementDataset(paths, cfg) for paths in file_splits]
-    split_names = ("train", "validation", "test")
-    for name, dataset in zip(split_names, datasets):
-        if not len(dataset):
-            raise ValueError(f"{name}データに学習可能なウィンドウがありません")
-
-    workers = cfg["num_workers"]
-    loader_options = {
-        "batch_size": cfg["batch_size"],
-        "num_workers": workers,
-        "pin_memory": cfg["pin_memory"],
-        "persistent_workers": cfg["persistent_workers"] and workers > 0,
-    }
-    generator = torch.Generator().manual_seed(cfg["seed"])
-    train_loader = DataLoader(
-        datasets[0], shuffle=True, generator=generator, **loader_options)
-    val_loader = DataLoader(datasets[1], shuffle=False, **loader_options)
-    test_loader = DataLoader(datasets[2], shuffle=False, **loader_options)
-
-    print(
-        f"録画数: train {len(recording_splits[0])} / "
-        f"validation {len(recording_splits[1])} / "
-        f"test {len(recording_splits[2])}")
-    print(
-        f"ウィンドウ数: train {len(datasets[0])} / "
-        f"validation {len(datasets[1])} / test {len(datasets[2])}")
-
-    device = cfg["device"]
-    use_amp = cfg["amp"] and device.startswith("cuda")
-    model = build_model(cfg).to(device)
-    criterion = nn.MSELoss()
-    optimizer = torch.optim.Adam(model.parameters(), lr=cfg["lr"])
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
-    model_save_path = os.path.join(cfg["output_dir"], "best_model.pt")
-    os.makedirs(cfg["output_dir"], exist_ok=True)
-
-    best_val_loss = float("inf")
-    best_epoch = 0
-    epochs_without_improvement = 0
-    for epoch in range(1, cfg["epochs"] + 1):
-        model.train()
-        train_loss_total = 0.0
-        train_samples = 0
-        for bx, by in train_loader:
-            bx = bx.to(device, non_blocking=use_amp)
-            by = by.to(device, non_blocking=use_amp)
-            optimizer.zero_grad(set_to_none=True)
-            with torch.amp.autocast("cuda" if use_amp else "cpu", enabled=use_amp):
-                loss = criterion(model(bx), by)
-            scaler.scale(loss).backward()
-            scaler.step(optimizer)
-            scaler.update()
-            train_loss_total += loss.item() * len(bx)
-            train_samples += len(bx)
-
-        train_loss = train_loss_total / train_samples
-        val_loss = evaluate(model, val_loader, criterion, device, use_amp)
-        print(
-            f"Epoch {epoch:02d}/{cfg['epochs']} | "
-            f"Train Loss: {train_loss:.4f} | Val Loss: {val_loss:.4f}")
-
-        if val_loss < best_val_loss:
-            best_val_loss = val_loss
-            best_epoch = epoch
-            epochs_without_improvement = 0
-            torch.save(model.state_dict(), model_save_path)
-        else:
-            epochs_without_improvement += 1
-            if epochs_without_improvement >= cfg["patience"]:
-                print(f"Early stopping at epoch {epoch}")
-                break
-
-    model.load_state_dict(
-        torch.load(model_save_path, map_location=device, weights_only=True))
-    test_loss = evaluate(model, test_loader, criterion, device, use_amp)
-    print(f"Best epoch: {best_epoch} | Test Loss: {test_loss:.4f}")
-    print(f"学習完了。モデルを保存しました: {model_save_path}")
-    return model_save_path
-
-
 if __name__ == "__main__":
     print("=" * 75)
     print("      [Link 2+3] 将来変位予測モデル学習 (閾値: 0.3m)")
@@ -337,4 +186,3 @@ if __name__ == "__main__":
         print("学習を行うには convert_csv_to_npz.py を実行してデータを生成してください。")
     else:
         print(f"データサンプル数: {len(npz_files)}")
-        train_model(npz_files)
